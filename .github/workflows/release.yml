@@ -54,7 +54,7 @@ jobs:
       official_release: true
 
   build-android:
-    name: Build Android APK
+    name: Build Android APKs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -70,11 +70,22 @@ jobs:
         working-directory: android
         run: ./gradlew --no-daemon :app:assembleRelease
 
-      - name: Upload Android artifact
+      - name: Build Hob AI release APK
+        working-directory: android-ai
+        run: ./gradlew --no-daemon :app:assembleRelease
+
+      - name: Name Android release assets
+        run: |
+          VERSION="$(jq -er '.version' package.json)"
+          mkdir -p release
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk "release/Hobgoblin-${VERSION}-android.apk"
+          cp android-ai/app/build/outputs/apk/release/app-release-unsigned.apk "release/Hobgoblin-${VERSION}-android-ai.apk"
+
+      - name: Upload Android artifacts
         uses: actions/upload-artifact@v4
         with:
           name: hobgoblin-android
-          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          path: release/*.apk
           if-no-files-found: error
 
   build-linux-source:
@@ -135,19 +146,6 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Prepare Android release asset
-        shell: bash
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          SOURCE="release-assets/app-release-unsigned.apk"
-          TARGET="release-assets/Hobgoblin-${VERSION}-android.apk"
-          if [[ ! -f "$SOURCE" ]]; then
-            echo "Missing Android release artifact: $SOURCE" >&2
-            find release-assets -maxdepth 2 -type f -print >&2
-            exit 1
-          fi
-          mv "$SOURCE" "$TARGET"
-
       - name: Validate release assets
         shell: bash
         run: |
@@ -158,6 +156,7 @@ jobs:
             "Hobgoblin-${VERSION}-arm64.exe"
             "Hobgoblin-${VERSION}-x64.exe"
             "Hobgoblin-${VERSION}-android.apk"
+            "Hobgoblin-${VERSION}-android-ai.apk"
             "Hobgoblin-${VERSION}-linux-source.tar.gz"
           )
 
@@ -205,5 +204,6 @@ jobs:
             "release-assets/Hobgoblin-${VERSION}-arm64.exe" \
             "release-assets/Hobgoblin-${VERSION}-x64.exe" \
             "release-assets/Hobgoblin-${VERSION}-android.apk" \
+            "release-assets/Hobgoblin-${VERSION}-android-ai.apk" \
             "release-assets/Hobgoblin-${VERSION}-linux-source.tar.gz" \
             --clobber
