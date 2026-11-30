@@ -9,8 +9,8 @@ class AndroidIdentityContractTest {
     fun `release identity matches the application version`() {
         val appBuild = File(androidProjectRoot(), "app/build.gradle.kts").readText()
 
-        assertTrue(appBuild.contains("""versionCode = 14"""))
-        assertTrue(appBuild.contains("""versionName = "2.4.0"""))
+        assertTrue(appBuild.contains("""versionCode = 15"""))
+        assertTrue(appBuild.contains("""versionName = "2.5.0"""))
     }
 
     @Test

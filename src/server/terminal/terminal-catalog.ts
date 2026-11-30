@@ -1,4 +1,5 @@
 import path from 'node:path'
+import * as v from 'valibot'
 import { getWorktrees } from '#/system/git/worktrees.ts'
 import { readBranchWorkspaceManifests } from '#/server/modules/branch-workspace-source.ts'
 import { workspaceRootId } from '#/server/modules/workspace-paths.ts'
@@ -7,10 +8,14 @@ import { isValidBranch, isValidCwd, isValidRepoLocator } from '#/shared/input-va
 import { resolveRepositoryRemoteTarget } from '#/system/remote/target.ts'
 import { buildRemoteTerminalInvocation } from '#/system/ssh/commands.ts'
 import { buildManagedLocalTerminalInvocation } from '#/system/local-terminal.ts'
+import { resolveProviderExecutable } from '#/system/commit-message-ai.ts'
 import { isRemoteRepoId, parseRemoteRepoId } from '#/shared/remote-repo.ts'
 import type { TmuxCleanupPreviewResult, TmuxSessionRecord } from '#/shared/tmux-cleanup.ts'
 import { terminalSessionScope } from '#/server/terminal/terminal-scope.ts'
+import type { TerminalRegistryLocation } from '#/server/terminal/terminal-registry-model.ts'
 import {
+  TERMINAL_AGENT_PROVIDERS,
+  type TerminalAgentProvider,
   formatTerminalId,
   isValidTerminalAttachmentId,
   isValidTerminalSize,
@@ -42,6 +47,8 @@ interface EnsureTerminalCatalogInput {
   attachmentId?: string
   existingTmuxSession?: TmuxSessionRecord
   tmuxCloseSupported?: boolean
+  agentProvider?: TerminalAgentProvider
+  codexResumeId?: string
 }
 
 type EnsureTerminalCatalogResult =
@@ -71,6 +78,7 @@ interface TerminalCatalogEnsureSessionInput {
   scope: string
   key: string
   cwd: string
+  registryLocation: TerminalRegistryLocation
   cols: number
   rows: number
   attachmentId?: string
@@ -82,6 +90,17 @@ interface TerminalCatalogEnsureSessionInput {
   tmuxSessionName?: string
   tmuxWorkingDirectory?: string
   tmuxCloseSupported?: boolean
+  agentProvider?: TerminalAgentProvider
+  restartDisabled?: boolean
+}
+
+interface TerminalCatalogLaunchContext {
+  terminalId: string
+  cols: number
+  rows: number
+  targetSessionKey: string
+  action: TerminalCatalogAction
+  registryLocation: TerminalRegistryLocation
 }
 
 interface TerminalCatalogManager {
@@ -104,6 +123,7 @@ interface TerminalCatalogOptions {
 
 class TerminalCatalog {
   private readonly options: TerminalCatalogOptions
+  private readonly pendingCreates = new Map<string, Promise<TerminalCatalogMutationResult>>()
 
   constructor(options: TerminalCatalogOptions) {
     this.options = options
@@ -112,9 +132,17 @@ class TerminalCatalog {
   async ensureOrRestore(clientId: string, input: EnsureTerminalCatalogInput): Promise<EnsureTerminalCatalogResult> {
     if (!this.options.isValidClientId(clientId)) return { ok: false, message: 'error.invalid-arguments' }
     if (!isValidRepoLocator(input.repoRoot)) return { ok: false, message: 'error.invalid-arguments' }
-    if (!(isValidBranch(input.branch) || (input.targetKind === 'branch-workspace' && input.branch === '')))
-      return { ok: false, message: 'error.invalid-arguments' }
+    if (!(isValidBranch(input.branch) || input.branch === '')) return { ok: false, message: 'error.invalid-arguments' }
     if (!isValidCwd(input.worktreePath)) return { ok: false, message: 'error.invalid-arguments' }
+    if (
+      input.codexResumeId !== undefined &&
+      (input.agentProvider !== 'codex' ||
+        input.launchMode !== 'native' ||
+        process.platform === 'win32' ||
+        isRemoteRepoId(input.repoRoot) ||
+        !v.is(v.pipe(v.string(), v.uuid()), input.codexResumeId))
+    )
+      return { ok: false, message: 'error.invalid-arguments' }
     const targetAuthorization = await authorizeBranchWorkspaceTerminalTarget(input)
     if (!targetAuthorization.ok) return targetAuthorization
     const repoRoot = normalizeTerminalRepoRoot(input.repoRoot)
@@ -136,22 +164,64 @@ class TerminalCatalog {
         ? 'restored'
         : 'reused'
       : 'created'
+    const context = {
+      terminalId,
+      cols,
+      rows,
+      targetSessionKey,
+      action,
+      registryLocation: { repoId: input.repoRoot, worktreePath: targetAuthorization.worktreePath },
+    }
 
     if (isRemoteRepoId(repoRoot)) {
-      return await this.ensureRemote(clientId, canonicalInput, { terminalId, cols, rows, targetSessionKey, action })
+      return await this.ensureRemote(clientId, canonicalInput, context)
     }
-    return await this.ensureLocal(clientId, canonicalInput, { terminalId, cols, rows, targetSessionKey, action })
+    return await this.ensureLocal(clientId, canonicalInput, context)
   }
 
   async create(clientId: string, input: TerminalCreateInput): Promise<TerminalCatalogMutationResult> {
     if (!this.options.isValidClientId(clientId)) return { ok: false, message: 'error.invalid-arguments' }
     if (!isValidRepoLocator(input.repoRoot)) return { ok: false, message: 'error.invalid-arguments' }
     if (!isValidTerminalAttachmentId(input?.attachmentId)) return { ok: false, message: 'error.invalid-arguments' }
+    if (
+      input.agentProvider !== undefined &&
+      (input.kind !== 'additional' || !TERMINAL_AGENT_PROVIDERS.includes(input.agentProvider))
+    ) {
+      return { ok: false, message: 'error.invalid-arguments' }
+    }
+    const scope = terminalSessionScope(input.repoRoot)
+    const previous = this.pendingCreates.get(scope)
+    const creation = Promise.resolve(previous)
+      .catch(() => {})
+      .then(() => this.createInScope(clientId, input))
+    this.pendingCreates.set(scope, creation)
+    try {
+      return await creation
+    } finally {
+      if (this.pendingCreates.get(scope) === creation) this.pendingCreates.delete(scope)
+    }
+  }
 
+  private async createInScope(clientId: string, input: TerminalCreateInput): Promise<TerminalCatalogMutationResult> {
+    const usedTmuxSlots = new Set<number>()
+    if (
+      input.agentProvider &&
+      input.launchMode === 'tmux-if-available' &&
+      (isRemoteRepoId(input.repoRoot) || process.platform !== 'win32')
+    ) {
+      const preview = await this.options.previewAssociatedTmuxSessions({
+        projectRoot: input.repoRoot,
+        itemPath: input.worktreePath,
+      })
+      if (!preview.ok) return preview
+      for (const session of preview.sessions) usedTmuxSlots.add(session.terminalNumber)
+    }
     const createResult = await this.ensureOrRestore(clientId, {
       ...input,
       terminalId:
-        input.kind === 'primary' ? 'terminal-1' : await this.nextTerminalId(input.repoRoot, input.worktreePath),
+        input.kind === 'primary'
+          ? 'terminal-1'
+          : await this.nextTerminalId(input.repoRoot, input.worktreePath, usedTmuxSlots),
     })
     if (!createResult.ok) return { ok: false, message: createResult.message }
     const sessions = await this.options.manager.listSessions(terminalSessionScope(input.repoRoot))
@@ -208,7 +278,8 @@ class TerminalCatalog {
       const key = sessionKey(canonicalInput.repoRoot, canonicalInput.worktreePath, terminalId)
       usedKeys.add(key)
       const result = await this.ensureOrRestore(clientId, {
-        ...canonicalInput,
+        ...input,
+        worktreePath: targetAuthorization.worktreePath,
         terminalId,
         launchMode: 'tmux-if-available',
         existingTmuxSession: tmuxSession,
@@ -257,11 +328,10 @@ class TerminalCatalog {
     return { pruned, remaining }
   }
 
-  async nextTerminalId(repoRoot: string, worktreePath: string): Promise<string> {
+  async nextTerminalId(repoRoot: string, worktreePath: string, usedIndexes = new Set<number>()): Promise<string> {
     const normalizedRepoRoot = normalizeTerminalRepoRoot(repoRoot)
     const normalizedWorktreePath = normalizeTerminalWorkingPath(repoRoot, worktreePath)
     const sessions = await this.options.manager.listSessions(terminalSessionScope(normalizedRepoRoot))
-    const usedIndexes = new Set<number>()
     for (const session of sessions) {
       const parsed = parseSessionKey(session.key)
       if (
@@ -282,13 +352,7 @@ class TerminalCatalog {
   private async ensureRemote(
     clientId: string,
     input: EnsureTerminalCatalogInput,
-    context: {
-      terminalId: string
-      cols: number
-      rows: number
-      targetSessionKey: string
-      action: TerminalCatalogAction
-    },
+    context: TerminalCatalogLaunchContext,
   ): Promise<EnsureTerminalCatalogResult> {
     const ref = parseRemoteRepoId(input.repoRoot)
     if (!ref) return { ok: false, message: 'error.ssh-config-changed' }
@@ -309,12 +373,14 @@ class TerminalCatalog {
       useTmux,
       existingTmuxSessionName: input.existingTmuxSession?.sessionName,
       existingTmuxServerName: input.existingTmuxSession?.serverName,
+      agentProvider: input.agentProvider,
     })
     const result = this.options.manager.ensureSession({
       ownerId: clientId,
       scope: input.repoRoot,
       key: context.targetSessionKey,
       cwd: process.cwd(),
+      registryLocation: context.registryLocation,
       cols: context.cols,
       rows: context.rows,
       attachmentId: input.attachmentId,
@@ -322,6 +388,7 @@ class TerminalCatalog {
       forceNew: context.action === 'created',
       command: invocation.command,
       args: invocation.args,
+      agentProvider: input.agentProvider,
       ...(invocation.tmuxSessionName
         ? {
             tmuxSessionName: invocation.tmuxSessionName,
@@ -338,13 +405,7 @@ class TerminalCatalog {
   private async ensureLocal(
     clientId: string,
     input: EnsureTerminalCatalogInput,
-    context: {
-      terminalId: string
-      cols: number
-      rows: number
-      targetSessionKey: string
-      action: TerminalCatalogAction
-    },
+    context: TerminalCatalogLaunchContext,
   ): Promise<EnsureTerminalCatalogResult> {
     if (input.targetKind === 'branch-workspace') {
       return await this.ensureLocalSession(clientId, input, {
@@ -359,11 +420,18 @@ class TerminalCatalog {
         ...context,
         repoRoot,
         worktreePath: repoRoot,
+        registryLocation: { ...context.registryLocation, worktreePath: context.registryLocation.repoId },
       })
     }
 
     const worktrees = await getWorktrees(input.repoRoot, { includeStatus: false })
-    const resolved = resolveKnownWorktree(worktrees, input.worktreePath, input.branch)
+    const resolved =
+      input.branch === ''
+        ? resolveKnownWorktree(
+            worktrees.filter((tree) => !tree.branch),
+            input.worktreePath,
+          )
+        : resolveKnownWorktree(worktrees, input.worktreePath, input.branch)
     if (!resolved.ok) return { ok: false, message: resolved.message }
 
     const repoRoot = terminalSessionScope(input.repoRoot)
@@ -372,24 +440,19 @@ class TerminalCatalog {
       ...context,
       repoRoot,
       worktreePath,
+      registryLocation: { ...context.registryLocation, worktreePath: resolved.path },
     })
   }
 
   private async ensureLocalSession(
     clientId: string,
     input: EnsureTerminalCatalogInput,
-    context: {
-      terminalId: string
-      cols: number
-      rows: number
-      targetSessionKey: string
-      action: TerminalCatalogAction
-      repoRoot: string
-      worktreePath: string
-    },
+    context: TerminalCatalogLaunchContext & { repoRoot: string; worktreePath: string },
   ): Promise<EnsureTerminalCatalogResult> {
     const terminalNumber = parseTerminalIdIndex(context.terminalId)
     if (terminalNumber === null) return { ok: false, message: 'error.invalid-arguments' }
+    const resumeExecutable = input.codexResumeId ? await resolveProviderExecutable('codex') : null
+    if (input.codexResumeId && !resumeExecutable) return { ok: false, message: 'error.unavailable' }
     const useTmux = normalizeTerminalLaunchMode(input.launchMode) === 'tmux-if-available'
     const invocation = buildManagedLocalTerminalInvocation(
       {
@@ -402,6 +465,7 @@ class TerminalCatalog {
         fallbackShell: process.env.SHELL,
         existingTmuxSessionName: input.existingTmuxSession?.sessionName,
         existingTmuxServerName: input.existingTmuxSession?.serverName,
+        agentProvider: input.agentProvider,
       },
     )
     const result = this.options.manager.ensureSession({
@@ -409,14 +473,17 @@ class TerminalCatalog {
       scope: context.repoRoot,
       key: context.targetSessionKey,
       cwd: context.worktreePath,
+      registryLocation: context.registryLocation,
       cols: context.cols,
       rows: context.rows,
       attachmentId: input.attachmentId,
       attachmentConnected: this.options.attachmentIsConnected(clientId, input.attachmentId),
       forceNew: context.action === 'created',
-      command: invocation?.command,
-      args: invocation?.args,
+      command: resumeExecutable ?? invocation?.command,
+      args: input.codexResumeId ? ['resume', input.codexResumeId] : invocation?.args,
+      restartDisabled: Boolean(input.codexResumeId),
       windowsInternalTerminalShell: input.windowsInternalTerminalShell,
+      agentProvider: input.agentProvider,
       ...(invocation
         ? {
             tmuxSessionName: invocation.tmuxSessionName,
